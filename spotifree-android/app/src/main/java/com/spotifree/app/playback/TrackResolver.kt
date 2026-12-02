@@ -26,7 +26,8 @@ import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import java.io.File
 import java.io.IOException
-import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 
 /** Thrown from the loader thread when a song cannot be played (the service skips it). */
 class TrackUnavailableException(val trackId: String, val reason: String) : IOException("unplayable:$reason")
@@ -48,8 +49,27 @@ class TrackResolver(
     private val settings: SettingsRepository,
 ) : ResolvingDataSource.Resolver {
 
-    /** Video ids whose primary stream URL failed: the next attempt rotates to fallback clients. */
-    val avoidNewPipe: MutableSet<String> = Collections.synchronizedSet(HashSet())
+    private val failedClients = ConcurrentHashMap<String, MutableSet<String>>()
+    private val lastClient = ConcurrentHashMap<String, String>()
+    private val lastVideoByTrack = ConcurrentHashMap<String, String>()
+
+    fun lastVideoId(trackId: String): String? = lastVideoByTrack[trackId]
+
+    fun excludedClients(videoId: String): Set<String> = failedClients[videoId]?.toSet().orEmpty()
+
+    /** Records the last client that served [videoIdHint] (or [trackId]) as failed so retries rotate. */
+    fun recordClientFailure(trackId: String, videoIdHint: String?): String? {
+        val vid = videoIdHint ?: lastVideoByTrack[trackId] ?: return null
+        val failed = lastClient[vid] ?: return vid
+        failedClients.computeIfAbsent(vid) { ConcurrentHashMap.newKeySet() }.add(failed)
+        return vid
+    }
+
+    fun clearFailures(trackId: String, videoIdHint: String?) {
+        val vid = videoIdHint ?: lastVideoByTrack[trackId] ?: return
+        failedClients.remove(vid)
+        lastClient.remove(vid)
+    }
 
     override fun resolveDataSpec(dataSpec: DataSpec): DataSpec {
         val uri = dataSpec.uri
@@ -94,6 +114,7 @@ class TrackResolver(
             }
         }
         if (videoId == null) throw TrackUnavailableException(trackId, "not_found")
+        lastVideoByTrack[trackId] = videoId
 
         val offline = settings.current.offlineMode || !Network.isNetworkAllowed(context, settings.current.allowMobileData)
         if (offline) {
@@ -109,11 +130,13 @@ class TrackResolver(
                 .setKey(key)
                 .build()
         }
+        val excluded = excludedClients(videoId)
         val resolved = try {
-            streams.resolve(videoId, settings.current.audioQuality, avoidNewPipe = videoId in avoidNewPipe)
+            streams.resolve(videoId, settings.current.audioQuality, excludeClients = excluded)
         } catch (e: StreamUnavailableException) {
             throw TrackUnavailableException(trackId, e.reason)
         }
+        lastClient[videoId] = resolved.client
         return dataSpec.buildUpon()
             .setUri(Uri.parse(resolved.url))
             .setKey(cacheKey(videoId, resolved.itag))
@@ -136,6 +159,13 @@ class TrackResolver(
             ).also { cacheInstance = it }
         }
 
+        internal fun buildStreamingHttpClient(http: OkHttpClient): OkHttpClient = http.newBuilder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            // Disable callTimeout on media streams so long songs do not abort after 60s when buffered/paused
+            .callTimeout(0, TimeUnit.SECONDS)
+            .build()
+
         fun dataSourceFactory(
             context: Context,
             http: OkHttpClient,
@@ -143,7 +173,8 @@ class TrackResolver(
             cache: SimpleCache,
             cacheWrites: () -> Boolean,
         ): DataSource.Factory {
-            val okHttp = OkHttpDataSource.Factory(http)
+            val streamHttp = buildStreamingHttpClient(http)
+            val okHttp = OkHttpDataSource.Factory(streamHttp)
                 .setDefaultRequestProperties(mapOf("User-Agent" to NewPipeDownloader.USER_AGENT))
             val rawUpstream = DefaultDataSource.Factory(context, okHttp)
             val upstream = DataSource.Factory {

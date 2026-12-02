@@ -398,4 +398,45 @@ class IntegrationLogicTest {
         val victims = com.spotifree.app.data.download.DownloadRepository.selectCacheVictims(entries, totalBytes = 1200, limitBytes = 500)
         assertEquals(listOf("t1", "t2"), victims)
     }
+
+    @Test
+    fun streamResolverProviderOrderPrioritizesNewPipeAndExcludesFailedClients() {
+        assertEquals(
+            listOf("newpipe", "VISIONOS", "ANDROID_VR", "IOS"),
+            com.spotifree.app.data.remote.StreamResolver.providerOrder(avoidNewPipe = false, excludeClients = emptySet()),
+        )
+        assertEquals(
+            listOf("ANDROID_VR", "IOS"),
+            com.spotifree.app.data.remote.StreamResolver.providerOrder(
+                avoidNewPipe = false,
+                excludeClients = setOf("newpipe", "VISIONOS"),
+            ),
+        )
+        assertEquals(
+            listOf("VISIONOS", "ANDROID_VR"),
+            com.spotifree.app.data.remote.StreamResolver.providerOrder(
+                avoidNewPipe = true,
+                excludeClients = setOf("IOS"),
+            ),
+        )
+    }
+
+    @Test
+    fun streamingHttpClientDisablesCallTimeoutWhilePreservingOfflineFirewall() {
+        val offlineClient = AppGraph.buildHttpClient(isOffline = { true })
+        val streamHttp = com.spotifree.app.playback.TrackResolver.buildStreamingHttpClient(offlineClient)
+        assertEquals(0, streamHttp.callTimeoutMillis)
+        try {
+            streamHttp.newCall(okhttp3.Request.Builder().url("https://example.com").build()).execute()
+            fail("Streaming HTTP client must still block HTTP in Offline Mode")
+        } catch (_: com.spotifree.app.playback.OfflineModeException) {
+            // Expected
+        }
+        try {
+            streamHttp.dns.lookup("example.com")
+            fail("Streaming HTTP client must still block DNS in Offline Mode")
+        } catch (_: com.spotifree.app.playback.OfflineModeException) {
+            // Expected
+        }
+    }
 }

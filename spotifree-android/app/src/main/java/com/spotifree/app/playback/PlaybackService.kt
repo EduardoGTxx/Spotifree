@@ -248,7 +248,10 @@ class PlaybackService : MediaLibraryService() {
                 }
             }
             if (playbackState == Player.STATE_READY) {
-                player.currentMediaItem?.mediaId?.let { retries.remove(it) }
+                player.currentMediaItem?.let { item ->
+                    retries.remove(item.mediaId)
+                    graph.trackResolver.clearFailures(item.mediaId, MediaItems.toTrack(item).youtubeId)
+                }
             }
         }
 
@@ -272,17 +275,21 @@ class PlaybackService : MediaLibraryService() {
         Log.w(TAG, "Playback error on ${track.title} (attempt $attempt): ${error.errorCodeName} ${unavailable?.reason ?: http?.responseCode ?: error.message}")
 
         val position = player.currentPosition
-        val vid = track.youtubeId
+        val vid = track.youtubeId ?: graph.trackResolver.lastVideoId(id)
         val retryable = unavailable == null || unavailable.reason == "bot_check" || unavailable.reason.startsWith("http_")
-        if (retryable && attempt <= 2 && vid != null) {
-            // Expired / forbidden URL: drop it and resolve again (second try skips the extractor)
+        if (retryable && attempt <= 3 && vid != null) {
+            // Expired / forbidden URL: drop it and rotate to an untried provider
             graph.streams.invalidate(vid)
-            if (attempt == 2 || http?.responseCode == 403) graph.trackResolver.avoidNewPipe.add(vid)
-            player.prepare()
+            if (http != null || unavailable != null || attempt >= 2) {
+                graph.trackResolver.recordClientFailure(id, vid)
+            }
             player.seekTo(player.currentMediaItemIndex, position)
+            player.prepare()
             player.play()
             return
         }
+        retries.remove(id)
+        graph.trackResolver.clearFailures(id, vid)
         publishError(track.title, unavailable?.reason ?: "error")
         if (player.hasNextMediaItem()) {
             player.seekToNextMediaItem()

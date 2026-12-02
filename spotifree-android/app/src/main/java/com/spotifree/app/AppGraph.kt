@@ -98,8 +98,13 @@ class AppGraph(val context: Context) {
         }
         val locale = Locale.getDefault()
         val country = locale.country.ifBlank { "US" }
+        val newPipeHttp = http.newBuilder()
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .callTimeout(20, TimeUnit.SECONDS)
+            .build()
         NewPipe.init(
-            NewPipeDownloader(http),
+            NewPipeDownloader(newPipeHttp),
             Localization(locale.language.ifBlank { "es" }, country),
             ContentCountry(country),
         )

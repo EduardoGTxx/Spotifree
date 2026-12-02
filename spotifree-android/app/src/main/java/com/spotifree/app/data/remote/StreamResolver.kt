@@ -47,11 +47,9 @@ class StreamUnavailableException(val reason: String) : Exception(reason)
 /**
  * Turns a YouTube Music / YouTube video id directly into an audio stream URL without any external
  * third-party converter websites:
- *  1. Direct YouTube Music / YouTube InnerTube "player" API calls (ANDROID_VR, IOS, VISIONOS)
- *     using a short per-request timeout so playback and downloads start in ~200-400 ms with zero
- *     HTML scraping or JS deobfuscation.
- *  2. In-app NewPipe Extractor fallback (also talks directly to YouTube) when a video requires
- *     signature deobfuscation.
+ *  1. In-app NewPipe Extractor (primary: uses working YouTube clients + JS n-param deobfuscation).
+ *  2. Direct YouTube / YouTube Music InnerTube "player" API calls (VISIONOS, ANDROID_VR, IOS)
+ *     using a short per-request timeout as automatic fallbacks when needed.
  * Results are cached until shortly before the URL expires.
  */
 class StreamResolver(
@@ -75,8 +73,8 @@ class StreamResolver(
     }
 
     /**
-     * @param avoidNewPipe when retrying after a 403 / playback error, skip the primary client and rotate fallbacks
-     * @param excludeClients optional client IDs that just failed (e.g. HTTP 403 during download)
+     * @param avoidNewPipe skip NewPipe Extractor (e.g. its URL just failed with 403 / an error)
+     * @param excludeClients optional client IDs that already failed (e.g. "newpipe", "IOS", "ANDROID_VR", "VISIONOS")
      */
     suspend fun resolve(
         videoId: String,
@@ -88,31 +86,28 @@ class StreamResolver(
             if (!avoidNewPipe && excludeClients.isEmpty()) cached(videoId)?.let { return@withContext it }
 
             var lastError: Throwable? = null
-            // 1. Direct InnerTube clients first (fast, ~200-400ms, no JS engine overhead, direct YouTube Music audio)
-            val orderedClients = if (avoidNewPipe) CLIENTS.drop(1) + CLIENTS.take(1) else CLIENTS
-            for (client in orderedClients) {
-                if (client.id in excludeClients) continue
-                try {
-                    return@withContext viaInnerTube(videoId, quality, client).also { remember(it) }
-                } catch (ec: kotlin.coroutines.cancellation.CancellationException) {
-                    throw ec
-                } catch (e: Throwable) {
-                    lastError = e
-                    Log.d(TAG, "InnerTube ${client.id} could not resolve $videoId: ${e.message}")
-                    if (e is StreamUnavailableException && e.reason == "protected") throw e
-                }
-            }
-
-            // 2. In-app NewPipe Extractor fallback for ciphered / web-only videos
-            if ("newpipe" !in excludeClients) {
-                try {
-                    return@withContext viaNewPipe(videoId, quality).also { remember(it) }
-                } catch (ec: kotlin.coroutines.cancellation.CancellationException) {
-                    throw ec
-                } catch (e: Throwable) {
-                    lastError = e
-                    Log.w(TAG, "NewPipe could not resolve $videoId: ${e.message}")
-                    if (isDefinitive(e)) throw StreamUnavailableException("protected")
+            for (provider in providerOrder(avoidNewPipe, excludeClients)) {
+                if (provider == "newpipe") {
+                    try {
+                        return@withContext viaNewPipe(videoId, quality).also { remember(it) }
+                    } catch (ec: kotlin.coroutines.cancellation.CancellationException) {
+                        throw ec
+                    } catch (e: Throwable) {
+                        lastError = e
+                        Log.w(TAG, "NewPipe could not resolve $videoId: ${e.message}")
+                        if (isDefinitive(e)) throw StreamUnavailableException("protected")
+                    }
+                } else {
+                    val client = CLIENTS.firstOrNull { it.id == provider } ?: continue
+                    try {
+                        return@withContext viaInnerTube(videoId, quality, client).also { remember(it) }
+                    } catch (ec: kotlin.coroutines.cancellation.CancellationException) {
+                        throw ec
+                    } catch (e: Throwable) {
+                        lastError = e
+                        Log.d(TAG, "InnerTube ${client.id} could not resolve $videoId: ${e.message}")
+                        if (e is StreamUnavailableException && e.reason == "protected") throw e
+                    }
                 }
             }
             throw (lastError as? StreamUnavailableException) ?: StreamUnavailableException(lastError?.message ?: "no_formats")
@@ -123,8 +118,10 @@ class StreamResolver(
         runCatchingCancellable { cacheDao.putFormat(StreamFormatEntity(s.videoId, s.itag, s.mimeType)) }
     }
 
-    private fun isDefinitive(e: Throwable): Boolean {
-        val m = (e.message ?: "").lowercase()
+    private fun isDefinitive(e: Throwable): Boolean = isDefinitiveMessage(e.message)
+
+    private fun isDefinitiveMessage(message: String?): Boolean {
+        val m = (message ?: "").lowercase()
         return listOf("private", "removed", "copyright", "not available in your country", "age", "members")
             .any { m.contains(it) } && !m.contains("bot")
     }
@@ -164,7 +161,7 @@ class StreamResolver(
             client.startsWith("IOS") -> runCatchingCancellable { YoutubeParsingHelper.getIosUserAgent(null) }.getOrDefault(IOS_UA)
             client.startsWith("ANDROID_VR") -> ANDROID_VR_UA
             client.startsWith("ANDROID") -> runCatchingCancellable { YoutubeParsingHelper.getAndroidUserAgent(null) }.getOrDefault(ANDROID_UA)
-            client.startsWith("VISIONOS") -> VISIONOS_UA
+            client.startsWith("VISIONOS") -> runCatchingCancellable { YoutubeParsingHelper.getVisionOsUserAgent(null) }.getOrDefault(VISIONOS_UA)
             else -> NewPipeDownloader.USER_AGENT
         }
     }
@@ -209,7 +206,12 @@ class StreamResolver(
         val status = root["playabilityStatus"]?.jsonObject?.get("status")?.jsonPrimitive?.contentOrNull
         if (status != null && status != "OK") {
             val reason = root["playabilityStatus"]?.jsonObject?.get("reason")?.jsonPrimitive?.contentOrNull ?: status
-            throw StreamUnavailableException(if (reason.contains("bot", true)) "bot_check" else if (status == "UNPLAYABLE" || status == "ERROR") "protected" else status)
+            val mapped = when {
+                reason.contains("bot", true) -> "bot_check"
+                isDefinitiveMessage(reason) -> "protected"
+                else -> status
+            }
+            throw StreamUnavailableException(mapped)
         }
         val adaptive = root["streamingData"]?.jsonObject?.get("adaptiveFormats")?.jsonArray
             ?: throw StreamUnavailableException("no_formats")
@@ -262,7 +264,27 @@ class StreamResolver(
         const val ANDROID_VR_UA = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
         const val VISIONOS_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
 
+        internal fun providerOrder(avoidNewPipe: Boolean, excludeClients: Set<String>): List<String> =
+            buildList {
+                if (!avoidNewPipe) add("newpipe")
+                CLIENTS.forEach { add(it.id) }
+            }.filterNot { it in excludeClients }
+
         private val CLIENTS = listOf(
+            Client(
+                id = "VISIONOS",
+                endpoint = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+                userAgent = VISIONOS_UA,
+                clientNameNumber = "101",
+                clientVersion = "1.02",
+                context = buildJsonObject {
+                    put("clientName", "VISIONOS"); put("clientVersion", "1.02")
+                    put("deviceMake", "Apple"); put("deviceModel", "RealityDevice17,1")
+                    put("osName", "visionOS"); put("osVersion", "26.5.23O471")
+                    put("hl", "en"); put("gl", "US")
+                },
+                extraHeaders = mapOf("Origin" to "https://www.youtube.com"),
+            ),
             Client(
                 id = "ANDROID_VR",
                 endpoint = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
@@ -288,20 +310,6 @@ class StreamResolver(
                     put("osVersion", "18.3.2.22D82"); put("hl", "en"); put("gl", "US")
                 },
                 extraHeaders = mapOf("Origin" to "https://music.youtube.com", "Referer" to "https://music.youtube.com/"),
-            ),
-            Client(
-                id = "VISIONOS",
-                endpoint = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
-                userAgent = VISIONOS_UA,
-                clientNameNumber = "101",
-                clientVersion = "1.02",
-                context = buildJsonObject {
-                    put("clientName", "VISIONOS"); put("clientVersion", "1.02")
-                    put("deviceMake", "Apple"); put("deviceModel", "RealityDevice17,1")
-                    put("osName", "visionOS"); put("osVersion", "26.5.23O471")
-                    put("hl", "en"); put("gl", "US")
-                },
-                extraHeaders = mapOf("Origin" to "https://www.youtube.com"),
             ),
         )
     }
